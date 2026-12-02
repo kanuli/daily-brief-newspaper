@@ -15,6 +15,7 @@ import build_today_daily_from_desk as daily
 import catch_up_live_into_desk as catchup
 from desk_freshness_policy import HKT
 from merge_live_into_desk import FLOORS, DESK_LABELS, merge
+from publication_coverage import bind_checkpoint, effective_live, semantic_sha
 from scheduled_publication_contract import CONTRACT, desk_checkpoint_errors, publisher_errors, time_label
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,6 +46,14 @@ def fixture():
                 newCount=len(items), updatedCount=0, developingCount=0, items=items,leadId=items[0]["id"])
     desk = dict(mode="ROLLING_DESK_LATEST", desks=rows, date=date, generatedAt=(when-timedelta(minutes=20)).isoformat())
     return live,desk
+
+
+def bound_desk(raw, projected, desk):
+    checkpointed = bind_checkpoint(raw, projected, desk)
+    packet = checkpointed["publicationCheckpoint"]
+    assert packet["liveSha256"] == hashlib.sha256(raw).hexdigest()
+    assert packet["deskSha256"] == semantic_sha(desk)
+    return checkpointed
 
 
 def pages_block(workflow):
@@ -123,16 +132,19 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(accepted["coverage"]["status"], "COMPLETE")
         validate_live({}, accepted, merged, rolling_desk_checkpoint=True, now=now)
 
+        checkpointed = bound_desk(raw, accepted, merged)
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp)
-            for name, value in [("latest", {}), ("live", accepted), ("desk-latest", merged)]:
-                (data / f"{name}.json").write_text(json.dumps(value), encoding="utf-8")
+            (data / "latest.json").write_text("{}", encoding="utf-8")
+            (data / "live.json").write_bytes(raw)
+            (data / "desk-latest.json").write_text(json.dumps(checkpointed), encoding="utf-8")
             with patch.object(daily, "DATA", data):
                 edition, result = daily.build(now=now)
+            self.assertEqual((data / "live.json").read_bytes(), raw)
         self.assertTrue(result["changed"])
         self.assertGreaterEqual(len(edition["articles"]), 8)
         self.assertEqual(edition["date"], live["date"])
-        validate_live(edition, accepted, merged, now=now)
+        validate_live(edition, effective_live(raw, checkpointed, now=now), checkpointed, now=now)
 
     def test_source_timestamp_and_label_validation(self):
         live,_ = fixture()
@@ -185,7 +197,9 @@ class PublicationTests(unittest.TestCase):
 
     def test_pages_gate_original_missing_counts_and_candidate_success(self):
         live,desk=fixture()
-        merged_live,merged_desk=merge(live,desk)
+        merged_live, merged_desk = merge(live, desk)
+        raw = json.dumps(live, ensure_ascii=False).encode("utf-8")
+        checkpointed = bound_desk(raw, merged_live, merged_desk)
         with tempfile.TemporaryDirectory() as tmp:
             data=Path(tmp)/"data";data.mkdir()
             cwd=Path.cwd()
@@ -199,9 +213,14 @@ class PublicationTests(unittest.TestCase):
                 (data/"desk-latest.json").write_text(json.dumps({"desks":{"world":[{}]*233}}),encoding="utf-8")
                 with self.assertRaisesRegex(SystemExit,r"desk mismatch world: reported=None actual=233 floor=8"):
                     exec(old,{})
-                (data/"desk-latest.json").write_text(json.dumps(merged_desk),encoding="utf-8")
-                (data/"live.json").write_text(json.dumps(merged_live),encoding="utf-8")
-                exec(pages_block(ROOT/".github/workflows/pages.yml"),{})
+                (data / "desk-latest.json").write_text(json.dumps(checkpointed), encoding="utf-8")
+                (data / "live.json").write_bytes(raw)
+                gate = pages_block(ROOT / ".github/workflows/pages.yml")
+                exec(gate, {})
+                self.assertEqual((data / "live.json").read_bytes(), raw)
+                (data / "live.json").write_bytes(raw + b"\n")
+                with self.assertRaisesRegex(ValueError, "FORMAL_DESK_CHECKPOINT_MISSING_STALE_OR_MISMATCHED"):
+                    exec(gate, {})
             finally:
                 os.chdir(cwd)
 
@@ -222,14 +241,17 @@ class PublicationTests(unittest.TestCase):
             root=Path(tmp)
             (root/"latest.json").write_text('{"date":"2020-01-01"}')
             (root/"desk-latest.json").write_text(json.dumps(merged_desk))
-            (root/"live.json").write_text(json.dumps(live))
-            with patch.object(daily,"DATA",root):
-                with self.assertRaisesRegex(SystemExit,"DAILY_SCHEDULED_LIVE_DESK_CHECKPOINT_HOLD"):
-                    daily.build()
-                (root/"live.json").write_text(json.dumps(merged_live))
-                anchor=datetime.fromisoformat(live["lastUpdated"]).astimezone(HKT)
-                daytime=anchor.replace(hour=23,minute=59,second=0)
-                edition, result=daily.build(now=daytime)
+            raw = json.dumps(live, ensure_ascii=False).encode("utf-8")
+            (root / "live.json").write_bytes(raw)
+            anchor = datetime.fromisoformat(live["lastUpdated"]).astimezone(HKT)
+            daytime = anchor.replace(hour=23, minute=59, second=0)
+            with patch.object(daily, "DATA", root):
+                with self.assertRaisesRegex(SystemExit, "DAILY_SCHEDULED_LIVE_DESK_CHECKPOINT_HOLD"):
+                    daily.build(now=daytime)
+                checkpointed = bound_desk(raw, merged_live, merged_desk)
+                (root / "desk-latest.json").write_text(json.dumps(checkpointed), encoding="utf-8")
+                edition, result = daily.build(now=daytime)
+                self.assertEqual((root / "live.json").read_bytes(), raw)
                 self.assertTrue(result["changed"])
                 self.assertEqual(edition["date"],live["date"])
 
