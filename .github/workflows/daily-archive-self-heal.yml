@@ -21,7 +21,6 @@ on:
 
 permissions:
   contents: write
-  actions: write
 
 concurrency:
   group: daily-archive-self-heal
@@ -112,12 +111,6 @@ jobs:
             fi
           fi
 
-      - name: Force Pages publication safety net
+      - name: Report Pages publication authorization hold
         if: github.event_name != 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          gh workflow run pages.yml --repo "${GITHUB_REPOSITORY}" --ref main
-          echo "DAILY_ARCHIVE_RECOVERY_PAGES_DISPATCHED"
+        run: echo 'DAILY_ARCHIVE_PAGES_HOLD_UNAUTHORIZED_FULL'
