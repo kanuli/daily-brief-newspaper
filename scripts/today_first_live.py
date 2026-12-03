@@ -18,14 +18,16 @@ import build_static_news_fallback as renderer
 import live_public_snapshot as public_snapshot
 from desk_freshness_policy import HKT, PUBLIC_DESK_FRESHNESS_HOURS, current_daily_dates, routed_slugs
 from merge_live_into_desk import DESK_LABELS, live_coverage_diagnostics
-from pages_publication_receipt import FILES as RECEIPT_FILES, RECEIPT as PAGES_RECEIPT, build as build_receipt, vocab_stamp
+from pages_publication_receipt import FILES as RECEIPT_FILES, RECEIPT as PAGES_RECEIPT, build as build_receipt, tracked_vocabulary, vocab_stamp
 from scheduled_publication_contract import CONTRACT, publisher_errors, stamp
 from verified_draft_pending import locator_only_url
+from today_first_replacement import plan as plan_replacement
 from today_first_replacement import public_state as replacement_public_state, stage as stage_replacement
 
 SCOPE = "AI_GROUP_CORE_LIVE_PAGES_RELEASE_V1"
 PUBLIC_BASE_SCOPE = "AI_GROUP_CORE_LIVE_PAGES_SNAPSHOT_RELEASE_V1"
 PUBLIC_BASE_MANIFEST = Path("config/newsroom-pages-public-baseline.json")
+PUBLIC_BASE_ARCHIVE = Path("config/newsroom-pages-public-baseline-archive.json")
 REPO = "kanuli/daily-brief-newspaper"
 SITE = "https://kanuli.github.io/daily-brief-newspaper/"
 CANDIDATE = "data/scheduled-live-candidate.json"
@@ -229,10 +231,10 @@ def public_bytes(name, *, byte_limit=None):
     return raw
 
 
-def reviewed_public_reader(plan):
+def reviewed_public_reader(plan, *, files=None):
     """Read with the approved per-file bound, retaining the legacy limit elsewhere."""
     def read(name):
-        expected = plan["files"].get(name)
+        expected = (plan["files"] if files is None else files).get(name)
         return public_bytes(name, byte_limit=expected["size"]) if expected else public_bytes(name)
     return read
 
@@ -321,8 +323,14 @@ def snapshot_plan(site_base):
     pin = os.environ.get("LIVE_PUBLIC_BASE_SHA256", "")
     with PUBLIC_BASE_MANIFEST.open("rb") as src:
         raw = src.read(256 * 1024 + 1)
+    archive_raw = None
+    if PUBLIC_BASE_ARCHIVE.exists():
+        with PUBLIC_BASE_ARCHIVE.open("rb") as src:
+            archive_raw = src.read(256 * 1024 + 1)
     plan = public_snapshot.reviewed(raw, sha_pin=pin, commit=site_base, repo=REPO,
-                                    receipt=PAGES_RECEIPT, required=REPLACEMENT_READBACK, parse=strict_json)
+                                    receipt=PAGES_RECEIPT, required=REPLACEMENT_READBACK, parse=strict_json,
+                                    archive_raw=archive_raw)
+    require(plan["schema"] == public_snapshot.SCOPED, "public snapshot rollout requires the complete scoped schema")
     return pin, plan
 
 
@@ -340,9 +348,11 @@ def main():
                     if "publicBaselineSha256" in receipt:
                         baseline, plan = snapshot_plan(receipt["siteBaseCommit"])
                         require(baseline == receipt["publicBaselineSha256"], "verified baseline pin differs")
-                        unchanged = {name: value for name, value in plan["files"].items() if name not in LIVE_OUTPUTS}
+                        expected = {name: value for name, value in public_snapshot.staged_files(plan).items()
+                                    if name not in LIVE_OUTPUTS}
                         missing = [name for name in plan["absent"] if name != PAGES_RECEIPT]
-                        public_snapshot.checked_public(plan, reviewed_public_reader(plan), paths=unchanged, absent=missing)
+                        public_snapshot.checked_public(plan, reviewed_public_reader(plan, files=expected),
+                                                        paths=expected, absent=missing)
                     print("TODAY_FIRST_PUBLIC_LIVE_MATCH", receipt["draftSha256"])
                     return
             except (OSError, ValueError):
@@ -418,6 +428,9 @@ def main():
                     canonical=canonical)
     elif snapshot is not None:
         public_snapshot.checked_public(snapshot, reviewed_public_reader(snapshot), output=site)
+        if "replacement" in snapshot:
+            files, digest = plan_replacement(git, site_base, PAGES_RECEIPT, canonical=canonical)
+            public_snapshot.apply_replacements(site, snapshot, files, digest)
         current_public = (site / LIVE).read_bytes()
     else:
         extract_base(site, runner / "today-first-base-artifact" / "artifact.tar")
@@ -427,8 +440,13 @@ def main():
                       candidate=candidate, site_base=site_base, current_public=current_public,
                       now=datetime.now(timezone.utc), public_baseline=base_pin)
     if receipt["decision"] == "READY":
+        vocab_inventory = None
+        if snapshot is not None:
+            vocab_inventory = tracked_vocabulary(Path.cwd(), site_base)
+            preserved_vocab = {name for name in snapshot["files"] if name.startswith("data/vocab/")}
+            require(set(vocab_inventory) == preserved_vocab, "scoped vocabulary inventory differs from the Git base")
         lineage = build_receipt(site, commit=site_base, run_id=os.environ["GITHUB_RUN_ID"],
-                                attempt=os.environ["GITHUB_RUN_ATTEMPT"])
+                                attempt=os.environ["GITHUB_RUN_ATTEMPT"], vocab_inventory=vocab_inventory)
         builder = os.environ["GITHUB_SHA"]
         require(bool(re.fullmatch(r"[0-9a-f]{40}",builder)), "invalid workflow builder identity")
         lineage.update(builderCommit=builder, liveCandidateCommit=candidate, liveDraftSha256=receipt["draftSha256"],
@@ -439,8 +457,10 @@ def main():
             lineage.update(release)
             receipt.update(release)
         elif snapshot is not None:
+            replaced = len(snapshot["replacement"]["files"])
             release = dict(publicBaselineSha256=base_pin, siteBaseCommit=site_base,
-                           preservedPublicPaths=len(snapshot["files"]) - 2)
+                           preservedPublicPaths=len(snapshot["files"]) - 2 - replaced,
+                           replacedNonLivePaths=replaced)
             lineage.update(release)
             receipt.update(release)
         else:
