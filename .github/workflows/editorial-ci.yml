@@ -2,7 +2,7 @@ name: Editorial CI
 
 on:
   pull_request:
-    branches: ["main"]
+    branches: ["main", "review/ai-group-v13-editorial-contract-20261128"]
   workflow_dispatch:
 
 permissions:
@@ -27,55 +27,50 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Classify PR live-data/currentness changes
+      - name: Classify changes to publication inputs
         id: live_contract
         shell: bash
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" != "pull_request" ]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            echo "Manual CI run: strict production-currentness validators enabled."
-            exit 0
-          fi
-
-          # pull_request checkout is GitHub's synthetic merge commit:
-          # HEAD^1 = current base, HEAD = base + this PR. This gives the exact
-          # effective PR change set without downloading the full repository history.
-          git diff --name-only HEAD^1 HEAD > /tmp/pr-changed-files.txt
-          cat /tmp/pr-changed-files.txt
           python - <<'PY' >> "$GITHUB_OUTPUT"
-          from pathlib import Path
+          import os
+          from subprocess import check_output
 
-          changed=Path('/tmp/pr-changed-files.txt').read_text(encoding='utf-8').splitlines()
-          exact={
-              'scripts/validate_stock_news.py',
-              'scripts/validate_publication_current.py',
-              'scripts/stock_news_rules.py',
-              'scripts/stock_news_heartbeat.py',
-              'scripts/desk_freshness_policy.py',
-          }
-          prefixes=(
-              'data/latest.json',
-              'data/live.json',
-              'data/desk-latest.json',
-              'data/stocks-latest.json',
-              'data/topic-more/',
-              'data/vocab/',
-          )
-          strict=any(path in exact or path.startswith(prefixes) for path in changed)
-          print('changed=' + ('true' if strict else 'false'))
+          if os.environ["EVENT_NAME"] != "pull_request":
+              # Manual CI observes the real currentness of the candidate.
+              changed = require_live = True
+          else:
+              # Read both sides of a rename as separate paths. The synthetic
+              # merge's first parent is the exact base used by this CI run.
+              paths = check_output(["git", "diff", "--no-renames", "--name-only", "-z", "HEAD^1", "HEAD"])
+              paths = [os.fsdecode(p) for p in paths.split(b"\0") if p]
+              publication_inputs = (
+                  "data/latest.json", "data/live.json", "data/desk-latest.json",
+                  "data/stocks-latest.json", "data/topic-more/", "data/vocab/",
+                  "data/scheduled-live-candidate.json",
+              )
+              contract = {
+                  "scripts/validate_stock_news.py", "scripts/validate_publication_current.py",
+                  "scripts/validate_editorial_v2.py", "scripts/validate_daily_v3.py",
+                  "scripts/source_headline_contract.py", "scripts/publication_coverage.py",
+                  "scripts/stock_news_rules.py", "scripts/stock_news_heartbeat.py",
+                  "scripts/desk_freshness_policy.py",
+              }
+              require_live = any(path.startswith(publication_inputs) for path in paths)
+              changed = require_live or any(path in contract for path in paths)
+
+          print(f"changed={str(changed).lower()}")
+          print(f"require_live_currentness={str(require_live).lower()}")
           PY
 
-      - name: Explain runtime-currentness ownership
-        if: steps.live_contract.outputs.changed != 'true'
+      - name: Record code-only PR currentness evidence
+        if: steps.live_contract.outputs.require_live_currentness == 'false'
         run: |
-          echo "PR does not change live editorial data/currentness validators."
-          echo "Skipping wall-clock freshness gates in PR CI only."
-          echo "Production keeps the same strict validators under Editor-in-Chief runtime supervision."
+          echo "Code review validates freshness logic on isolated fixtures."
+          echo "The existing publication inputs in this checkout are not certified current."
+          echo "The production Pages and signed Publisher gates remain required."
 
       - name: Normalize the pinned historical Live fixture for structural PR checks
         if: github.event_name == 'pull_request' && steps.live_contract.outputs.changed != 'true'
@@ -122,7 +117,10 @@ jobs:
         run: PYTHONPATH=scripts python scripts/recover_manga_freshness_watchdog.py
 
       - name: Rebuild Rolling Desk and Live coverage metadata
-        run: python scripts/merge_live_into_desk.py
+        run: |
+          cp data/live.json "$RUNNER_TEMP/original-live.json"
+          python scripts/merge_live_into_desk.py
+          python scripts/publication_coverage.py "$RUNNER_TEMP/original-live.json"
 
       - name: Validate Python syntax for deployment builders
         run: |
@@ -186,22 +184,29 @@ jobs:
           node --check assets/js/site-tts-canto-nano.js
           node --check assets/js/page-updated-time.js
 
+      - name: Source-headline and detached checkpoint contracts
+        run: python scripts/test_editorial_contract_repair.py
+
       - name: Structural editorial data validation
         run: |
           python scripts/validate_daily_v3.py
-          python scripts/validate_editorial_v2.py
+          python scripts/publication_coverage.py --validate-editorial
           python scripts/audit_tts_language.py
 
-      - name: Strict live currentness validation when PR changes the live contract
-        if: steps.live_contract.outputs.changed == 'true'
-        run: |
-          python scripts/validate_stock_news.py
-          python scripts/validate_publication_current.py
+      - name: Strict stock currentness validation when PR changes the live contract
+        if: ${{ !cancelled() && steps.live_contract.outputs.changed == 'true' }}
+        run: python scripts/validate_stock_news.py
+
+      - name: Strict Live currentness for publication input changes and manual validation
+        if: ${{ !cancelled() && steps.live_contract.outputs.require_live_currentness != 'false' }}
+        run: python scripts/validate_publication_current.py --detached
 
       - name: Build static no-JS newspaper
+        if: ${{ !cancelled() }}
         run: python scripts/build_static_news_fallback.py
 
       - name: Verify prerendered pages contain current stories
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           python - <<'PY'
