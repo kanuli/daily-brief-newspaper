@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  actions: write
+  actions: read
   contents: read
 
 concurrency:
@@ -119,15 +119,18 @@ jobs:
             echo "reason=public-live-canto-nano-voice-runtime-current" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Restart Pages deployment
+      - name: Report Pages health failure and hold automatic full publication
         if: steps.inspect.outputs.restart == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          REASON: ${{ steps.inspect.outputs.reason }}
         run: |
-          echo "Pages auto maintenance: ${{ steps.inspect.outputs.reason }}"
-          gh workflow run pages.yml --repo "${{ github.repository }}" --ref main
-          echo "PAGES_AUTO_MAINTENANCE_RESTART_DISPATCHED"
+          echo "::error title=PAGES_AUTO_MAINTENANCE_HOLD_UNAUTHORIZED_FULL::Pages auto maintenance detected $REASON. Full publication requires release authorization."
+          exit 1
+
+      - name: Pages run active
+        if: steps.inspect.outputs.reason == 'pages-active'
+        run: echo "Pages deployment is in progress."
 
       - name: Pages healthy
-        if: steps.inspect.outputs.restart != 'true'
+        if: steps.inspect.outputs.reason == 'public-live-canto-nano-voice-runtime-current'
         run: echo "Pages deployment healthy (${{ steps.inspect.outputs.reason }})."
