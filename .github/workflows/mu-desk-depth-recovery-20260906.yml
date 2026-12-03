@@ -1,15 +1,10 @@
 name: One-shot MU desk-depth recovery 2026-09-06
 
 on:
-  push:
-    branches: ["main"]
-    paths:
-      - ".github/workflows/mu-desk-depth-recovery-20260906.yml"
   workflow_dispatch:
 
 permissions:
   contents: write
-  actions: write
 
 concurrency:
   group: "mu-desk-depth-recovery-20260906"
@@ -105,8 +100,6 @@ jobs:
 
       - name: Validate and publish recovery
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python -m json.tool data/desk-latest.json >/dev/null
@@ -124,7 +117,7 @@ jobs:
           for attempt in 1 2 3 4 5; do
             if git push origin HEAD:main; then
               echo 'MU_DESK_DEPTH_RECOVERY_PUBLISHED'
-              gh workflow run pages.yml --repo "${GITHUB_REPOSITORY}" --ref main || true
+              echo 'MU_DESK_PAGES_HOLD_UNAUTHORIZED_FULL'
               exit 0
             fi
             git fetch origin main

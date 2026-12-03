@@ -363,6 +363,15 @@ jobs:
               continue
             fi
 
+            case "$robot:${wf,,}" in
+              pages:*|*:pages.yml|*:.github/workflows/pages.yml|*:338322854|*:'deploy daily brief to github pages')
+                echo 'EIC_PAGES_HOLD_UNAUTHORIZED_FULL'
+                printf '{"assignmentId":"%s","robot":"%s","workflow":"%s","mode":"%s","faultClass":"%s","dispatched":false,"reason":"pages-release-authorization-required"}\n' \
+                  "$assignment_id" "$robot" "$wf" "$mode" "$fault" >> /tmp/editor-news-execution.jsonl
+                continue
+                ;;
+            esac
+
             gh run list --repo "${GITHUB_REPOSITORY}" --workflow "$wf" --limit 20 \
               --json databaseId,status,createdAt > /tmp/assignment-active.json 2>/dev/null || printf '[]' > /tmp/assignment-active.json
 
