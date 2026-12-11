@@ -1,4 +1,5 @@
 name: Deploy Daily Brief to GitHub Pages
+run-name: ${{ inputs.publication_scope == 'live' && inputs.live_transaction_id != '' && format('Scoped Live {0}', inputs.live_transaction_id) || 'Deploy Daily Brief to GitHub Pages' }}
 
 on:
   workflow_dispatch:
@@ -18,8 +19,17 @@ on:
       live_site_base_commit:
         description: Exact source commit from the Pages receipt or separately pinned replacement
         type: string
-      live_core_approval:
-        description: Base64 Core-signed Live release envelope (never a signing key)
+      live_published_commit:
+        description: Exact verified main publication commit for a scoped public snapshot
+        type: string
+      live_transaction_id:
+        description: Exact scoped transaction marker for unattended publication
+        type: string
+      live_expected_builder:
+        description: Reviewed main SHA for this unattended run
+        type: string
+      live_approval_sha256:
+        description: SHA-256 of the protected, short-lived Core release envelope
         type: string
 
 
@@ -70,6 +80,17 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Fence unattended dispatch to the approved actor and first attempt
+        if: inputs.live_transaction_id != ''
+        env:
+          EXPECTED_ACTOR_ID: ${{ vars.NEWSROOM_PAGES_DISPATCH_ACTOR_ID }}
+          RUN_ACTOR_ID: ${{ github.actor_id }}
+          EXPECTED_BUILDER: ${{ inputs.live_expected_builder }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_ACTOR_ID" =~ ^[1-9][0-9]*$ && "$EXPECTED_ACTOR_ID" = "$RUN_ACTOR_ID" ]]
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          [[ "$EXPECTED_BUILDER" =~ ^[0-9a-f]{40}$ && "$EXPECTED_BUILDER" = "$GITHUB_SHA" ]]
       - name: Require a separately configured Core release key
         env:
           LIVE_CORE_PUBLIC_KEY: ${{ vars.NEWSROOM_CORE_RELEASE_PUBLIC_KEY }}
@@ -105,7 +126,11 @@ jobs:
         env:
           LIVE_CANDIDATE_COMMIT: ${{ inputs.live_candidate_commit }}
           LIVE_SITE_BASE_COMMIT: ${{ inputs.live_site_base_commit }}
-          LIVE_CORE_APPROVAL: ${{ inputs.live_core_approval }}
+          LIVE_CORE_APPROVAL: ${{ inputs.live_transaction_id != '' && secrets[format('NEWSROOM_LIVE_CORE_APPROVAL_{0}', inputs.live_transaction_id)] || inputs.live_transaction_id == '' && secrets.NEWSROOM_LIVE_CORE_APPROVAL || '' }}
+          LIVE_TRANSACTION_ID: ${{ inputs.live_transaction_id }}
+          GH_TOKEN: ${{ github.token }}
+          LIVE_APPROVAL_SHA256: ${{ inputs.live_approval_sha256 }}
+          LIVE_PUBLISHED_COMMIT: ${{ inputs.live_published_commit }}
           LIVE_CORE_PUBLIC_KEY: ${{ vars.NEWSROOM_CORE_RELEASE_PUBLIC_KEY }}
         run: |
           set -euo pipefail
@@ -125,7 +150,11 @@ jobs:
         env:
           LIVE_CANDIDATE_COMMIT: ${{ inputs.live_candidate_commit }}
           LIVE_SITE_BASE_COMMIT: ${{ inputs.live_site_base_commit }}
-          LIVE_CORE_APPROVAL: ${{ inputs.live_core_approval }}
+          LIVE_CORE_APPROVAL: ${{ inputs.live_transaction_id != '' && secrets[format('NEWSROOM_LIVE_CORE_APPROVAL_{0}', inputs.live_transaction_id)] || inputs.live_transaction_id == '' && secrets.NEWSROOM_LIVE_CORE_APPROVAL || '' }}
+          LIVE_TRANSACTION_ID: ${{ inputs.live_transaction_id }}
+          GH_TOKEN: ${{ github.token }}
+          LIVE_APPROVAL_SHA256: ${{ inputs.live_approval_sha256 }}
+          LIVE_PUBLISHED_COMMIT: ${{ inputs.live_published_commit }}
           LIVE_CORE_PUBLIC_KEY: ${{ vars.NEWSROOM_CORE_RELEASE_PUBLIC_KEY }}
         run: |
           set -euo pipefail

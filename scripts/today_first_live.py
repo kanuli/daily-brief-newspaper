@@ -12,6 +12,7 @@ import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
 import time
+import urllib.error
 import urllib.request
 
 import build_static_news_fallback as renderer
@@ -88,13 +89,17 @@ def verify_ed25519(public, message, signature, *, openssl):
         require(p.returncode == 0, "invalid Core approval signature")
 
 
-def verify_approval(token, pin, raw, candidate, site_base, now, *, openssl="openssl", public_baseline=None):
+def verify_approval(token, pin, raw, candidate, site_base, now, *, openssl="openssl", public_baseline=None, published_commit=None):
     require(bool(token and pin), "CORE_LIVE_APPROVAL_UNAVAILABLE")
     require(len(token) <= 4096 and len(pin) <= 88, "approval exceeds size bounds")
     envelope = strict_json(base64.b64decode(token, validate=True))
     require(isinstance(envelope, dict) and set(envelope) == {"claims", "signature"}, "invalid approval envelope")
     claims = envelope["claims"]
     expected = CLAIMS if public_baseline is None else CLAIMS | {"publicBaselineSha256"}
+    if published_commit is not None:
+        require(public_baseline is not None and re.fullmatch(r"[a-f0-9]{40}", published_commit),
+                "invalid scoped publication commit")
+        expected = expected | {"publishedCommit"}
     scope = SCOPE if public_baseline is None else PUBLIC_BASE_SCOPE
     require(isinstance(claims, dict) and set(claims) == expected, "unrecognized Core release claims")
     require((claims["scope"], claims["repository"], claims["actor"], claims["decision"]) ==
@@ -103,6 +108,8 @@ def verify_approval(token, pin, raw, candidate, site_base, now, *, openssl="open
         require(claims["publicBaselineSha256"] == public_baseline, "approval does not bind the public baseline")
     require((claims["candidateCommit"], claims["siteBaseCommit"], claims["draftSha256"]) ==
             (candidate, site_base, hash_bytes(raw)), "approval does not bind the exact input and site base")
+    if published_commit is not None:
+        require(claims["publishedCommit"] == published_commit, "approval does not bind the published commit")
     issued, expires = stamp(claims["issuedAt"]), stamp(claims["expiresAt"])
     require(issued <= now < expires and expires - issued <= timedelta(minutes=30), "invalid or expired Core approval")
     public = base64.b64decode(pin, validate=True)
@@ -159,10 +166,10 @@ def diagnostics(live, *, daily, desk, stock, now):
 
 
 def prepare(site, raw, *, token, pin, candidate, site_base, current_public, now, openssl="openssl",
-            public_baseline=None):
+            public_baseline=None, published_commit=None):
     live = candidate_live(raw, now=now)
     issued = verify_approval(token, pin, raw, candidate, site_base, now, openssl=openssl,
-                             public_baseline=public_baseline)
+                             public_baseline=public_baseline, published_commit=published_commit)
     require(stamp(live["lastUpdated"]) <= issued, "Core approved before edition was produced")
     if current_public == raw:
         return {"decision": "ALREADY_PUBLIC", "draftSha256": hash_bytes(raw)}
@@ -334,6 +341,67 @@ def snapshot_plan(site_base):
     return pin, plan
 
 
+def prior_scoped_receipt(site_base, pin, raw):
+    row = live_base_receipt(raw, site_base)
+    require(row["schema"] == "PUBLICATION_BUILD_RECEIPT_V2" and row.get("publicBaselineSha256") == pin
+            and row.get("siteBaseCommit") == site_base
+            and all(re.fullmatch(r"[a-f0-9]{40}", row.get(k, ""))
+                    for k in ("publishedCommit", "builderCommit", "liveCandidateCommit")),
+            "public receipt is not a prior scoped deployment")
+    require(row.get("liveDraftSha256") == row["files"][LIVE], "prior live receipt hash mismatch")
+    return row
+
+
+def verify_scoped_origin(row):
+    run_id, attempt = row["runId"], row["runAttempt"]
+    endpoint = f"repos/{REPO}/actions/runs/{run_id}"
+    def api(route):
+        reply = subprocess.run(["gh", "api", route], capture_output=True, check=False, timeout=20)
+        require(reply.returncode == 0 and 0 < len(reply.stdout) <= 1048576,
+                "prior Pages run cannot be independently verified")
+        return strict_json(reply.stdout)
+    run = api(endpoint + f"/attempts/{attempt}")
+    require(run.get("id") == int(run_id) and run.get("run_attempt") == int(attempt)
+            and run.get("status") == "completed" and run.get("conclusion") == "success"
+            and run.get("event") == "workflow_dispatch" and run.get("head_branch") == "main"
+            and run.get("repository", {}).get("full_name") == REPO
+            and run.get("path") == ".github/workflows/pages.yml"
+            and run.get("head_sha") == row["builderCommit"], "prior Pages run identity or result differs")
+    received = api(endpoint + "/artifacts?per_page=50")
+    require(any(a.get("name") == "github-pages" and (a.get("size_in_bytes") or 0) > 0
+                for a in received.get("artifacts", [])), "prior Pages artifact evidence missing")
+    return hash_bytes(git("show", f"{row['publishedCommit']}:{LIVE}")) == row["liveDraftSha256"]
+
+
+def snapshot_public_state(plan, site_base, pin, *, output=None, read=public_bytes, origin=verify_scoped_origin):
+    """Use the approved bootstrap or the exact verified continuation of that scope."""
+    try:
+        raw = read(PAGES_RECEIPT)
+    except urllib.error.HTTPError as failure:
+        if failure.code != 404:
+            raise
+        reader = reviewed_public_reader(plan) if read is public_bytes else read
+        public_snapshot.checked_public(plan, reader, output=output)
+        return None
+    row = prior_scoped_receipt(site_base, pin, raw)
+    require(origin(row), "prior published Git Live differs")
+    staged = public_snapshot.staged_files(plan)
+    stable = {k: v for k, v in staged.items() if k not in LIVE_OUTPUTS}
+    require(all(name in staged and (name in LIVE_OUTPUTS or item == staged[name]["sha256"])
+                for name, item in row["files"].items()), "prior receipt diverges from reviewed non-Live bytes")
+    reader = reviewed_public_reader(plan, files=stable) if read is public_bytes else read
+    public_snapshot.checked_public(plan, reader, output=output, paths=stable,
+                                    absent=[name for name in plan["absent"] if name != PAGES_RECEIPT])
+    for name in (LIVE, "live.html"):
+        current = read(name)
+        require(hash_bytes(current) == row["files"][name], "prior public Live does not match V2")
+        if output is not None:
+            with (output / name).open("xb") as stream:
+                stream.write(current)
+    require(read(PAGES_RECEIPT) == raw, "prior public receipt moved")
+    return hash_bytes(raw)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("operation", choices=("base", "prepare", "check", "verify"))
@@ -375,6 +443,23 @@ def main():
                 and os.environ.get("LIVE_REPLACEMENT_SOURCE") == site_base,
                 "separately approved replacement baseline is not enabled")
     token, pin = os.environ.get("LIVE_CORE_APPROVAL"), os.environ.get("LIVE_CORE_PUBLIC_KEY")
+    token_pin = os.environ.get("LIVE_APPROVAL_SHA256", "")
+    if args.operation in {"prepare", "check"}:
+        require(bool(token and re.fullmatch(r"[a-f0-9]{64}", token_pin))
+                and hash_bytes(token.encode("ascii")) == token_pin, "protected Core approval digest mismatch")
+    published = os.environ.get("LIVE_PUBLISHED_COMMIT") if snapshot is not None else None
+    if snapshot is not None and args.operation in {"prepare", "check"}:
+        require(bool(published and re.fullmatch(r"[a-f0-9]{40}", published)),
+                "scoped Pages publication commit is required")
+        require(published.encode("ascii") in git("rev-list", "--first-parent", "HEAD").splitlines(),
+                "authorized publication commit is not on the workflow builder first-parent chain")
+        require(git("rev-parse", f"{published}:{LIVE}") == git("rev-parse", f"HEAD:{LIVE}")
+                == git("rev-parse", f"{candidate}:{CANDIDATE}"), "published Live blob changed")
+        if args.operation == "check":
+            git("fetch", "--no-tags", "origin", "refs/heads/main")
+            require(published.encode("ascii") in git("rev-list", "--first-parent", "FETCH_HEAD").splitlines()
+                    and git("rev-parse", f"FETCH_HEAD:{LIVE}") == git("rev-parse", f"{published}:{LIVE}"),
+                    "main Live changed before scoped deployment")
     if args.operation == "base":
         require(base_mode == "existing", "Pages artifact recovery only applies to the existing base")
         try:
@@ -391,7 +476,9 @@ def main():
         raw = (site / LIVE).read_bytes()
         receipt = strict_json((runner / "today-first-result.json").read_bytes())
         candidate_live(raw, now=now)  # recheck HKT midnight and source freshness before deploy
-        verify_approval(token, pin, raw, candidate, site_base, now, public_baseline=base_pin)
+        verify_approval(token, pin, raw, candidate, site_base, now, public_baseline=base_pin, published_commit=published)
+        require(receipt.get("approvalTransaction", "") == os.environ.get("LIVE_TRANSACTION_ID", ""),
+                "built Pages transaction marker changed")
         require(receipt["decision"] == "READY" and hash_bytes(raw) == receipt["draftSha256"]
                 and hash_bytes((site / "live.html").read_bytes()) == receipt["liveHtmlSha256"],
                 "built Live payload changed")
@@ -404,7 +491,8 @@ def main():
                     "replacement base or pinned public snapshot moved before deployment")
         elif snapshot is not None:
             require(receipt["publicBaselineSha256"] == base_pin, "reviewed public baseline changed")
-            public_snapshot.checked_public(snapshot, reviewed_public_reader(snapshot))
+            prior = snapshot_public_state(snapshot, site_base, base_pin)
+            require(prior == receipt["scopedPriorReceiptSha256"], "scoped public predecessor changed")
         else:
             require(public_bytes(PAGES_RECEIPT) == base_path.read_bytes(), "public Pages base moved before deployment")
         require(hash_bytes((site / PAGES_RECEIPT).read_bytes()) == receipt["pagesReceiptSha256"],
@@ -417,7 +505,7 @@ def main():
     require(git("ls-tree", candidate, "--", CANDIDATE).startswith(b"100644 blob "), "candidate is not a regular file")
     require(0 < int(git("cat-file", "-s", f"{candidate}:{CANDIDATE}")) <= MAX_DRAFT, "candidate file outside bounds")
     raw = git("show", f"{candidate}:{CANDIDATE}")
-    verify_approval(token, pin, raw, candidate, site_base, now, public_baseline=base_pin)
+    verify_approval(token, pin, raw, candidate, site_base, now, public_baseline=base_pin, published_commit=published)
     site.mkdir()
     if replacement:
         current_public = public_bytes(LIVE)
@@ -427,8 +515,8 @@ def main():
                     tracked_files=REPLACEMENT_READBACK, public_pin=os.environ["LIVE_REPLACEMENT_PUBLIC_PIN"],
                     canonical=canonical)
     elif snapshot is not None:
-        public_snapshot.checked_public(snapshot, reviewed_public_reader(snapshot), output=site)
-        if "replacement" in snapshot:
+        scoped_prior = snapshot_public_state(snapshot, site_base, base_pin, output=site)
+        if scoped_prior is None and "replacement" in snapshot:
             files, digest = plan_replacement(git, site_base, PAGES_RECEIPT, canonical=canonical)
             public_snapshot.apply_replacements(site, snapshot, files, digest)
         current_public = (site / LIVE).read_bytes()
@@ -438,7 +526,7 @@ def main():
     preserved = preserved_site_hash(site)
     receipt = prepare(site, raw, token=token, pin=pin,
                       candidate=candidate, site_base=site_base, current_public=current_public,
-                      now=datetime.now(timezone.utc), public_baseline=base_pin)
+                      now=datetime.now(timezone.utc), public_baseline=base_pin, published_commit=published)
     if receipt["decision"] == "READY":
         vocab_inventory = None
         if snapshot is not None:
@@ -458,11 +546,17 @@ def main():
             receipt.update(release)
         elif snapshot is not None:
             replaced = len(snapshot["replacement"]["files"])
-            release = dict(publicBaselineSha256=base_pin, siteBaseCommit=site_base,
+            release = dict(publicBaselineSha256=base_pin, siteBaseCommit=site_base, publishedCommit=published,
                            preservedPublicPaths=len(snapshot["files"]) - 2 - replaced,
                            replacedNonLivePaths=replaced)
             lineage.update(release)
             receipt.update(release)
+            receipt["scopedPriorReceiptSha256"] = scoped_prior
+            transaction = os.environ.get("LIVE_TRANSACTION_ID", "")
+            if transaction:
+                require(bool(re.fullmatch(r"[A-F0-9]{48}", transaction)), "invalid scoped transaction")
+                lineage["approvalTransaction"] = transaction
+                receipt["approvalTransaction"] = transaction
         else:
             lineage["previousPagesReceiptSha256"] = hash_bytes(base_path.read_bytes())
         next_receipt = canonical(lineage)
