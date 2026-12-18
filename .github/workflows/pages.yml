@@ -6,8 +6,11 @@ on:
     inputs:
       publication_scope:
         type: choice
-        options: [full, live]
+        options: [full, live, nas-edition]
         default: full
+      nas_edition_commit:
+        description: NAS newspaper edition commit already on main
+        type: string
       live_candidate_commit:
         description: Exact prepublish-news tip for the approved Live bytes
         type: string
@@ -169,7 +172,7 @@ jobs:
 
 
   deploy:
-    if: inputs.publication_scope != 'live'
+    if: inputs.publication_scope == 'full'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -389,4 +392,107 @@ jobs:
               except Exception as exc:
                   last=exc; time.sleep(5)
           else: raise SystemExit('deployed publication verify failed: '+str(last))
+          PY
+
+  nas-edition:
+    if: github.repository == 'kanuli/daily-brief-newspaper' && github.ref == 'refs/heads/main' && inputs.publication_scope == 'nas-edition'
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    environment:
+      name: github-pages
+      url: ${{ steps.nas_deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Materialize the accepted NAS newspaper edition
+        env:
+          NAS_COMMIT: ${{ inputs.nas_edition_commit }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$NAS_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$NAS_COMMIT" "$GITHUB_SHA"
+          python - <<'PY'
+          import datetime, hashlib, json, os, pathlib, subprocess
+          from urllib.parse import urlsplit
+          hkt=datetime.timezone(datetime.timedelta(hours=8))
+          today=datetime.datetime.now(hkt).date().isoformat()
+          commit=os.environ['NAS_COMMIT']
+          def git_bytes(path):
+              return subprocess.check_output(['git','show',commit+':'+path])
+          marker=json.loads(git_bytes('data/publication-marker.json'))
+          live_raw=git_bytes('data/live.json')
+          live=json.loads(live_raw)
+          assert marker['classification']=='CURRENT_DAY_EDITORIAL_EDITION'
+          assert marker['date']==live['date']==today
+          assert hashlib.sha256(live_raw).hexdigest()==marker['liveSha256']
+          items=live['items']
+          assert items and len(items)==marker['articleCount']
+          ids=set(); urls=set()
+          for story in items:
+              stamp=datetime.datetime.fromisoformat(story['publishedAt'].replace('Z','+00:00'))
+              assert stamp.tzinfo is not None and stamp.astimezone(hkt).date().isoformat()==today
+              assert story['sourceName'] and story['title'] and story['summary']
+              assert urlsplit(story['sourceUrl']).scheme=='https'
+              assert story['id'] not in ids and story['sourceUrl'] not in urls
+              ids.add(story['id']); urls.add(story['sourceUrl'])
+          latest=json.loads(git_bytes('data/latest.json'))
+          assert latest['date']==today and latest['articles']==items
+          assert json.loads(git_bytes('data/'+today+'.json'))==latest
+          desk=json.loads(git_bytes('data/desk-latest.json'))
+          for story in items:
+              for slug in story['deskSlugs']:
+                  assert story['id'] in {r['id'] for r in desk['desks'][slug]}
+          previous=json.loads(pathlib.Path('data/archive.json').read_bytes())
+          accepted=json.loads(git_bytes('data/archive.json'))
+          histories={r['date']:r for r in accepted['editions']}
+          assert today in histories
+          # Keep historical archive rows already present in the current checkout.
+          assert all(r['date']==today or r['date'] in histories for r in previous['editions'])
+          names=['data/live.json','data/latest.json','data/desk-latest.json','data/archive.json','data/publication-marker.json',
+                 'data/'+today+'.json','editions/'+today+'.html','index.html','live.html','archive.html','world.html','asia.html',
+                 'hong-kong.html','japan.html','finance.html','technology.html','manga-anime.html','manchester-united.html','football.html']
+          for name in names:
+              target=pathlib.Path(name)
+              target.parent.mkdir(parents=True,exist_ok=True)
+              target.write_bytes(git_bytes(name))
+          print('NAS_EDITION_READY',today,len(items),marker['liveSha256'])
+          PY
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+      - name: Upload the exact NAS newspaper edition and preserved website assets
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: .
+      - name: Deploy to GitHub Pages
+        id: nas_deployment
+        uses: actions/deploy-pages@v4
+      - name: Confirm real public newspaper readback
+        env:
+          PAGE_URL: ${{ steps.nas_deployment.outputs.page_url }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib,json,os,time,urllib.request
+          from pathlib import Path
+          marker=json.loads(Path('data/publication-marker.json').read_bytes())
+          url=os.environ['PAGE_URL'].rstrip('/')+'/data/live.json'
+          for attempt in range(12):
+              try:
+                  req=urllib.request.Request(url+'?verify='+str(time.time_ns()),headers={'Cache-Control':'no-cache'})
+                  with urllib.request.urlopen(req,timeout=15) as response:
+                      raw=response.read()
+                  if hashlib.sha256(raw).hexdigest()==marker['liveSha256']:
+                      print('NAS_EDITION_PUBLIC_READBACK_PASS',marker['date'],marker['articleCount']); break
+              except OSError:
+                  pass
+              time.sleep(5)
+          else: raise SystemExit('NAS_EDITION_PUBLIC_READBACK_MISMATCH')
           PY
